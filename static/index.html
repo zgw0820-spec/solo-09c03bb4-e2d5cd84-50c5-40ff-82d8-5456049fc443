@@ -1,0 +1,322 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>冷站换档 · 训练回放服务</title>
+<style>
+  :root {
+    --bg: #0f1720; --panel: #17222e; --line: #26384a; --txt: #e6edf3;
+    --muted: #8aa0b5; --accent: #38bdf8; --ok: #34d399; --warn: #fbbf24; --bad: #f87171;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--txt);
+         font: 14px/1.55 "SF Mono", ui-monospace, Menlo, Consolas, monospace; }
+  header { padding: 22px 28px 10px; border-bottom: 1px solid var(--line); }
+  header h1 { margin: 0 0 4px; font-size: 20px; font-weight: 600; }
+  header p { margin: 0; color: var(--muted); }
+  main { display: grid; grid-template-columns: 1.15fr 1fr; gap: 16px; padding: 18px 28px 40px; }
+  section { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 16px 18px; }
+  section h2 { margin: 0 0 12px; font-size: 15px; font-weight: 600; color: var(--accent); }
+  label { display: block; color: var(--muted); margin: 8px 0 4px; }
+  input[type=number], input[type=text] { width: 100%; padding: 7px 9px; color: var(--txt);
+    background: #0b131b; border: 1px solid var(--line); border-radius: 6px; font: inherit; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; }
+  .row > * { flex: 1 1 110px; }
+  button { cursor: pointer; border: 1px solid #2f4b63; background: #1d3244; color: var(--txt);
+    border-radius: 6px; padding: 8px 12px; font: inherit; }
+  button:hover { border-color: var(--accent); }
+  button.primary { background: #0b4f6c; border-color: var(--accent); }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  .actions { margin-top: 14px; display: flex; gap: 8px; flex-wrap: wrap; }
+  .metrics { margin-top: 14px; display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; }
+  .metric { background: #0b131b; border: 1px solid var(--line); border-radius: 8px; padding: 9px 11px; }
+  .metric b { display: block; font-size: 18px; color: var(--ok); }
+  .metric span { color: var(--muted); }
+  pre { margin: 10px 0 0; padding: 10px; max-height: 260px; overflow: auto;
+        background: #0b131b; border: 1px solid var(--line); border-radius: 8px; white-space: pre-wrap; }
+  table { width: 100%; border-collapse: collapse; margin-top: 10px; font-size: 12.5px; }
+  th, td { text-align: left; padding: 5px 7px; border-bottom: 1px solid var(--line); }
+  th { color: var(--muted); font-weight: 500; }
+  .tag { display: inline-block; padding: 1px 6px; border-radius: 4px; font-size: 11.5px; }
+  .tag.ok { background: #0d3327; color: var(--ok); }
+  .tag.skip { background: #3b2d0d; color: var(--warn); }
+  .timings { margin-top: 6px; color: var(--muted); }
+  .timings td:last-child { color: var(--accent); }
+  .hint { color: var(--muted); font-size: 12.5px; margin-top: 6px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>冷站换档 · 训练回放服务</h1>
+  <p>采集器上报连续步 → 片段池 → 训练器按权重抽批 → TD 误差回写权重。不同回合可交错。</p>
+</header>
+
+<main>
+  <div style="display:flex; flex-direction:column; gap:16px;">
+    <section>
+      <h2>① 采集器 · 样例入池</h2>
+      <div class="row">
+        <div><label>回合编号</label><input id="ep" type="text" value="ep-1" /></div>
+        <div><label>起始步号</label><input id="start" type="number" value="0" min="0" /></div>
+        <div><label>步数</label><input id="count" type="number" value="6" min="1" max="200" /></div>
+      </div>
+      <div class="row">
+        <div><label>换档前水温</label><input id="tb" type="number" value="26" step="0.1" /></div>
+        <div><label>换档后水温</label><input id="ta" type="number" value="25.4" step="0.1" /></div>
+        <div><label>冷机档位</label><input id="mode" type="text" value="2" /></div>
+      </div>
+      <div class="row">
+        <div><label>奖励</label><input id="reward" type="number" value="0.1" step="0.01" /></div>
+        <div><label>末步标记</label>
+          <select id="done" style="width:100%;padding:7px 9px;color:var(--txt);background:#0b131b;border:1px solid var(--line);border-radius:6px;font:inherit;">
+            <option value="0">否（回合继续）</option>
+            <option value="1" selected>是（回合结束）</option>
+          </select>
+        </div>
+      </div>
+      <div class="actions">
+        <button class="primary" id="btn-ingest">入池样例回合</button>
+        <button id="btn-step">再入池一步</button>
+        <button id="btn-clear">清空缓冲池</button>
+      </div>
+      <div class="hint">每步水温自起始值逐步下降 0.1℃；“末步标记=是”表示该回合在此步结束，不足四步会取短片段。回合结束后应换编号再入池。</div>
+      <div class="metrics">
+        <div class="metric"><b id="m-steps">0</b><span>池内原始步</span></div>
+        <div class="metric"><b id="m-frags">0</b><span>可抽片段</span></div>
+        <div class="metric"><b id="m-cap">—</b><span>容量</span></div>
+        <div class="metric"><b id="m-weight">0</b><span>片段权重合计</span></div>
+      </div>
+      <pre id="ingest-log">等待操作…</pre>
+    </section>
+
+    <section>
+      <h2>③ TD 误差 · 权重回写</h2>
+      <div class="row">
+        <div><label>片段编号</label><input id="fid" type="number" min="1" value="1" /></div>
+        <div><label>TD 误差</label><input id="td" type="number" value="0.42" step="0.001" /></div>
+        <div><label>模型更新步号</label><input id="upd" type="number" min="0" value="1" /></div>
+      </div>
+      <div class="actions">
+        <button class="primary" id="btn-error">回填误差</button>
+        <button id="btn-error-retry">重复回填（步号不变）</button>
+      </div>
+      <div class="hint">仅当片段仍在池中，且首次回报或步号大于上次生效值时，权重改为 |TD| + 0.01。</div>
+      <pre id="error-log">等待操作…</pre>
+      <table>
+        <thead><tr><th>片段</th><th>回合</th><th>步区间</th><th>权重</th><th>生效步号</th></tr></thead>
+        <tbody id="frag-rows"></tbody>
+      </table>
+    </section>
+  </div>
+
+  <div style="display:flex; flex-direction:column; gap:16px;">
+    <section>
+      <h2>② 训练器 · 抽批</h2>
+      <div class="row">
+        <div><label>批大小</label><input id="batch" type="number" value="4" min="1" max="128" /></div>
+      </div>
+      <div class="actions">
+        <button class="primary" id="btn-sample">抽取一批</button>
+        <button id="btn-state">刷新状态</button>
+      </div>
+      <div class="hint">按同一时刻的片段权重带放回抽样；无片段时提示继续采集。</div>
+      <pre id="sample-log">等待操作…</pre>
+    </section>
+
+    <section>
+      <h2>操作耗时</h2>
+      <table>
+        <thead><tr><th>时刻</th><th>操作</th><th>耗时</th></tr></thead>
+        <tbody id="timing-rows"></tbody>
+      </table>
+    </section>
+  </div>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const timingRows = $("timing-rows");
+let stepCursor = 0;      // 下次“再入池一步”的步号
+let currentEpisode = null;
+
+async function call(method, path, body) {
+  const started = performance.now();
+  const res = await fetch(path, {
+    method,
+    headers: { "Content-Type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const elapsed = performance.now() - started;
+  const text = await res.text();
+  let data;
+  try { data = JSON.parse(text); } catch { data = { raw: text }; }
+  const serverMs = data && data.elapsed_ms;
+  addTiming(path, serverMs !== undefined ? `${serverMs} ms（服务端）` : `—`, elapsed);
+  if (!res.ok) {
+    const detail = data.detail ?? data;
+    throw new Error(typeof detail === "string" ? detail : JSON.stringify(detail));
+  }
+  return data;
+}
+
+function addTiming(path, serverText, clientMs) {
+  const tr = document.createElement("tr");
+  tr.innerHTML = `<td>${new Date().toLocaleTimeString()}</td><td>${path}</td>` +
+                 `<td>${serverText} / ${clientMs.toFixed(1)} ms（往返）</td>`;
+  timingRows.prepend(tr);
+  while (timingRows.children.length > 14) timingRows.lastChild.remove();
+}
+
+function refreshState() {
+  return call("GET", "/api/state?fragment_limit=200").then((s) => {
+    $("m-steps").textContent = s.buffered_steps;
+    $("m-frags").textContent = s.fragment_count;
+    $("m-cap").textContent = s.capacity;
+    $("m-weight").textContent = s.total_fragment_weight.toFixed(3);
+    const rows = $("frag-rows");
+    rows.innerHTML = "";
+    for (const f of s.fragments || []) {
+      const tr = document.createElement("tr");
+      tr.innerHTML = `<td>${f.fragment_id}</td><td>${f.episode_id}</td>` +
+        `<td>${f.start_step}…${f.start_step + f.length - 1}（${f.length}步）</td>` +
+        `<td>${f.weight.toFixed(4)}</td><td>${f.weight_updated_at ?? "—"}</td>`;
+      tr.onclick = () => { $("fid").value = f.fragment_id; };
+      rows.appendChild(tr);
+    }
+    return s;
+  });
+}
+
+function parseMode(raw) {
+  // 纯数字档位按数字上报，其余按字符串上报；空串按 0 档
+  const text = raw.trim();
+  if (text === "") return 0;
+  const n = Number(text);
+  return Number.isFinite(n) ? n : text;
+}
+
+async function ingestEpisode() {
+  try {
+    const ep = $("ep").value.trim() || "ep-1";
+    const start = Number($("start").value);
+    const count = Number($("count").value);
+    if (!Number.isInteger(start) || start < 0) throw new Error("起始步号需为非负整数");
+    if (!Number.isInteger(count) || count < 1 || count > 200) throw new Error("步数需为 1..200");
+    const tb0 = Number($("tb").value), ta0 = Number($("ta").value);
+    const mode = $("mode").value.trim();
+    const reward = Number($("reward").value);
+    const doneFlag = $("done").value === "1";
+    const steps = [];
+    for (let i = 0; i < count; i += 1) {
+      steps.push({
+        episode_id: ep,
+        step_index: start + i,
+        chiller_mode: parseMode(mode),
+        temp_before: tb0 - i * 0.1,
+        temp_after: ta0 - i * 0.1,
+        reward,
+        done: doneFlag && i === count - 1,
+      });
+    }
+    const res = await call("POST", "/api/steps/batch", steps);
+    stepCursor = start + count;
+    currentEpisode = ep;
+    const frags = res.results.flatMap((r) => r.fragments_created);
+    $("ingest-log").textContent =
+      `已入池 ${res.accepted} 步，新片段 ${res.fragments_created} 个\n` +
+      (frags.length ? frags.map((f) => `#${f.fragment_id} ${f.episode_id} 起始步${f.start_step} 长度${f.length}${f.full ? "" : "（末步截断）"}`).join("\n")
+                   : "尚不足四步，继续下一步");
+    await refreshState();
+    if (frags.length) $("fid").value = frags[0].fragment_id;
+  } catch (e) { $("ingest-log").textContent = `失败：${e.message}`; }
+}
+
+async function ingestOneStep() {
+  try {
+    const ep = $("ep").value.trim() || "ep-1";
+    if (currentEpisode === null) { currentEpisode = ep; stepCursor = 0; }
+    if (currentEpisode !== ep) throw new Error("切换回合请先点“入池样例回合”或清空缓冲池");
+    const i = stepCursor;
+    const res = await call("POST", "/api/steps", {
+      episode_id: currentEpisode,
+      step_index: i,
+      chiller_mode: parseMode($("mode").value),
+      temp_before: Number($("tb").value) - i * 0.1,
+      temp_after: Number($("ta").value) - i * 0.1,
+      reward: Number($("reward").value),
+      done: false,
+    });
+    stepCursor += 1;
+    const frags = res.fragments_created;
+    $("ingest-log").textContent =
+      `入池 ${ep} 第 ${i} 步；累计 ${res.buffered_steps} 步\n` +
+      (frags.length ? frags.map((f) => `新片段 #${f.fragment_id}（${f.length}步）`).join("，") : "暂无新片段");
+    await refreshState();
+  } catch (e) { $("ingest-log").textContent = `失败：${e.message}`; }
+}
+
+async function resetAll() {
+  try {
+    await call("POST", "/api/reset");
+    stepCursor = 0; currentEpisode = null;
+    $("ingest-log").textContent = "缓冲池已清空";
+    $("sample-log").textContent = "等待操作…";
+    $("error-log").textContent = "等待操作…";
+    await refreshState();
+  } catch (e) { $("ingest-log").textContent = `失败：${e.message}`; }
+}
+
+async function drawBatch() {
+  try {
+    const size = Number($("batch").value);
+    if (!Number.isInteger(size) || size < 1) throw new Error("批大小需为正整数");
+    const res = await call("POST", "/api/samples", { batch_size: size });
+    if (res.waiting_for_data) {
+      $("sample-log").textContent = `${res.message}（耗时 ${res.elapsed_ms} ms）`;
+      return;
+    }
+    const lines = [
+      `批大小 ${res.batch_size}，可抽片段 ${res.pool_size}，权重合计 ${res.total_weight.toFixed(4)}`,
+      ...res.samples.map((s) => {
+        const traj = s.trajectory.map((t) => `  步${t.step_index} 档${t.chiller_mode} ` +
+          `${t.temp_before}→${t.temp_after}℃ r=${t.reward}${t.done ? " 末步" : ""}`).join("\n");
+        return `片段 #${s.fragment_id}（${s.episode_id}）权重 ${s.weight.toFixed(3)}，单次抽中概率 ${(s.probability * 100).toFixed(2)}%\n${traj}`;
+      }),
+    ];
+    $("sample-log").textContent = lines.join("\n\n");
+    $("fid").value = res.samples[0].fragment_id;
+  } catch (e) { $("sample-log").textContent = `失败：${e.message}`; }
+}
+
+async function sendError(sameStep) {
+  try {
+    const fid = Number($("fid").value);
+    const td = Number($("td").value);
+    const upd = Number($("upd").value);
+    if (!Number.isInteger(fid) || fid < 1) throw new Error("片段编号需为正整数");
+    if (!Number.isFinite(td)) throw new Error("TD 误差需为数字");
+    if (!Number.isInteger(upd) || upd < 0) throw new Error("模型更新步号需为非负整数");
+    const res = await call("POST", "/api/td-errors", { fragment_id: fid, td_error: td, update_step: upd });
+    const applied = res.applied
+      ? `<span class="tag ok">已生效</span> 权重 ${res.old_weight.toFixed(4)} → ${res.new_weight.toFixed(4)}（${res.reason}）`
+      : `<span class="tag skip">已跳过</span> ${res.message || res.reason}`;
+    const prefix = sameStep ? "重复回填：\n" : "";
+    $("error-log").innerHTML = `${prefix}片段 #${fid}，TD=${td}，更新步号 ${upd}\n${applied}` +
+      (res.last_effective_update_step !== undefined ? `\n上次生效步号 ${res.last_effective_update_step}，当前权重 ${res.current_weight.toFixed(4)}` : "");
+    await refreshState();
+  } catch (e) { $("error-log").textContent = `失败：${e.message}`; }
+}
+
+$("btn-ingest").onclick = ingestEpisode;
+$("btn-step").onclick = ingestOneStep;
+$("btn-clear").onclick = resetAll;
+$("btn-sample").onclick = drawBatch;
+$("btn-state").onclick = () => refreshState().catch((e) => { $("sample-log").textContent = `失败：${e.message}`; });
+$("btn-error").onclick = () => sendError(false);
+$("btn-error-retry").onclick = () => sendError(true);
+
+refreshState().catch(() => {});
+</script>
+</body>
+</html>

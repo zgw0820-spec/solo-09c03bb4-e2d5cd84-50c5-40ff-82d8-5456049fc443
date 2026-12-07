@@ -1,0 +1,20 @@
+services:
+  replay:
+    build: .
+    image: cooling-replay:latest
+    ports:
+      - "8000:8000"
+    environment:
+      # 启动时可配的缓冲容量（原始步数），上限 100000
+      BUFFER_CAPACITY: "${BUFFER_CAPACITY:-100000}"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=2).status==200 else 1)"
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+    restart: unless-stopped
