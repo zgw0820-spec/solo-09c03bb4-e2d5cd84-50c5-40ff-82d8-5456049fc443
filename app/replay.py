@@ -27,6 +27,24 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import Any
 
+from .episode_registry import (
+    DEFAULT_VALIDATION_MAX_RECORDS,
+    EpisodeRegistry,
+    MemoryValidationBackend,
+    ValidationBackend,
+)
+from .replay_errors import EpisodeSequenceError, ValidationStoreError
+
+__all__ = [
+    "FRAGMENT_LEN",
+    "EpisodeSequenceError",
+    "ValidationStoreError",
+    "EpisodeRegistry",
+    "MemoryValidationBackend",
+    "ValidationBackend",
+    "ReplayBuffer",
+]
+
 FRAGMENT_LEN = 4
 INITIAL_WEIGHT = 1.0
 ERROR_WEIGHT_BASE = 0.01
@@ -70,14 +88,16 @@ class Fragment:
 
 @dataclass
 class EpisodeState:
+    """Pool-only bookkeeping for one episode's not-yet-fragmented steps.
+
+    Sequence authority (expected next index / finished flag) lives in the
+    :class:`~app.episode_registry.EpisodeRegistry`, which survives trajectory
+    eviction.  This object is dropped as soon as the episode has no pending
+    steps and no fragment left in the pool.
+    """
+
     episode_id: str
     pending: list[Step] = field(default_factory=list)
-    finished: bool = False
-    next_index: int | None = None
-
-
-class EpisodeSequenceError(ValueError):
-    pass
 
 
 class ReplayBuffer:
@@ -85,7 +105,14 @@ class ReplayBuffer:
 
     MAX_CAPACITY = 100_000
 
-    def __init__(self, capacity: int = 100_000) -> None:
+    def __init__(
+        self,
+        capacity: int = 100_000,
+        *,
+        registry: EpisodeRegistry | None = None,
+        validation_backend: ValidationBackend | None = None,
+        validation_max_records: int = DEFAULT_VALIDATION_MAX_RECORDS,
+    ) -> None:
         if isinstance(capacity, bool) or not isinstance(capacity, int):
             raise ValueError("capacity must be an integer")
         if not 1 <= capacity <= self.MAX_CAPACITY:
@@ -100,6 +127,16 @@ class ReplayBuffer:
         self._episodes: dict[str, EpisodeState] = {}
         self._fragments: dict[int, Fragment] = {}
         self._fragment_count_by_episode: dict[str, int] = {}
+        # Sequence validation ledger, independent of capacity eviction.  Its
+        # default LRU backend bounds resident memory by validation_max_records
+        # instead of growing with the number of episodes ever (or evicted).
+        if registry is not None:
+            self.registry = registry
+        else:
+            backend = validation_backend or MemoryValidationBackend(
+                max_records=validation_max_records
+            )
+            self.registry = EpisodeRegistry(backend)
         self._next_frag_id = 1
         self._stats: dict[str, int] = {
             "steps_received": 0,
@@ -111,6 +148,8 @@ class ReplayBuffer:
             "errors_reported": 0,
             "weights_updated": 0,
             "errors_skipped": 0,
+            "sequence_conflicts": 0,
+            "validation_store_errors": 0,
         }
 
     # ------------------------------------------------------------------ ingest
@@ -133,19 +172,25 @@ class ReplayBuffer:
             raise ValueError("step_index must be >= 0")
 
         with self._lock:
+            # Sequence authority first, and BEFORE any pool mutation: a
+            # conflict (409) or a validation-store failure (503 retryable)
+            # must leave the records, eviction counters and fragments exactly
+            # as they were.  The ledger survives trajectory eviction, so the
+            # checks below keep working after every old step of an episode
+            # has aged out of the pool.
+            try:
+                self.registry.accept(episode_id, step_index, bool(done))
+            except EpisodeSequenceError:
+                self._stats["sequence_conflicts"] += 1
+                raise
+            except ValidationStoreError:
+                self._stats["validation_store_errors"] += 1
+                raise
+
             state = self._episodes.get(episode_id)
-            if state is not None and state.finished:
-                raise EpisodeSequenceError(
-                    f"episode {episode_id!r} is already finished"
-                )
             if state is None:
                 state = EpisodeState(episode_id=episode_id)
                 self._episodes[episode_id] = state
-            elif state.next_index is not None and step_index != state.next_index:
-                raise EpisodeSequenceError(
-                    f"episode {episode_id!r}: expected step_index "
-                    f"{state.next_index}, got {step_index}"
-                )
 
             step = Step(
                 episode_id=episode_id,
@@ -158,18 +203,17 @@ class ReplayBuffer:
                 arrival_seq=next(self._step_seq),
             )
             state.pending.append(step)
-            state.next_index = step_index + 1
             self._records.append(step)
             self._stats["steps_received"] += 1
 
             # Following the spec, eviction is by insertion order and happens
             # before fragment building, so no evicted step slips into a new
-            # fragment.
+            # fragment.  Only a step that passed sequence validation reaches
+            # this point, so a rejected report can never trigger eviction.
             evicted = self._enforce_capacity()
 
             created: list[dict[str, Any]]
             if done:
-                state.finished = True
                 created = self._flush_terminal(state)
             else:
                 created = self._commit_full_chunks(state)
@@ -220,11 +264,13 @@ class ReplayBuffer:
         self._maybe_forget_episode(fragment.episode_id)
 
     def _maybe_forget_episode(self, episode_id: str) -> None:
-        """Drop per-episode bookkeeping that no longer protects any data.
+        """Drop pool-only per-episode bookkeeping that no longer protects data.
 
-        Keeping it would leak memory for abandoned/interleaved episodes once
-        all their steps have been evicted.  The only loss is duplicate /
-        out-of-order detection for data that is no longer buffered anyway.
+        The sequence validation record lives in ``self.registry`` and is NOT
+        touched here: forgetting the pool track is what keeps
+        ``_episodes`` bounded by buffered data, while the ledger still
+        rejects duplicate / gap / finished-continuation reports after the
+        episode's trajectory has been fully evicted.
         """
         state = self._episodes.get(episode_id)
         if (
@@ -370,9 +416,9 @@ class ReplayBuffer:
                 "buffered_steps": len(self._records),
                 "fragment_count": len(self._fragments),
                 "episode_count": len(self._episodes),
-                "episodes_unfinished": sum(
-                    1 for s in self._episodes.values() if not s.finished
-                ),
+                "episodes_unfinished": self.registry.unfinished_count(),
+                "validation_records": self.registry.size(),
+                "validation_capacity": self.registry.capacity,
                 "pending_steps": sum(len(s.pending) for s in self._episodes.values()),
                 "total_fragment_weight": sum(
                     f.weight for f in self._fragments.values()
@@ -410,13 +456,18 @@ class ReplayBuffer:
             }
 
     def reset(self) -> None:
-        """Empty the pool (demo/testing helper).
+        """Empty the pool AND the episode validation ledger (demo/testing).
 
         Fragment ids stay monotonic across resets: a trainer holding an id
         from before the reset must never have its report aliased onto a new
-        fragment that reuses the id.
+        fragment that reuses the id.  Sequence records are cleared as well so
+        a fresh run starts with no remembered episodes.
         """
         with self._lock:
+            # Clear the ledger first: if its backend fails, the error
+            # propagates as a retryable 503 and the pool is left untouched so
+            # the caller can retry the reset.
+            self.registry.clear()
             self._records.clear()
             self._episodes.clear()
             self._fragments.clear()

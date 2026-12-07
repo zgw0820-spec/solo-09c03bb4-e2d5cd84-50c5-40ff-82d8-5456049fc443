@@ -8,11 +8,11 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import FileResponse
+from fastapi.responses import JSONResponse, FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from .replay import EpisodeSequenceError, ReplayBuffer
+from .replay import EpisodeSequenceError, ReplayBuffer, ValidationStoreError
 from .settings import settings
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -21,10 +21,13 @@ STATIC_DIR = BASE_DIR / "static"
 app = FastAPI(
     title="冷站换档训练回放服务",
     description="采集器入池 -> 连续四步片段 -> 加权抽批 -> TD 误差回写",
-    version="1.0.0",
+    version="1.1.0",
 )
 
-buffer = ReplayBuffer(capacity=settings.buffer_capacity)
+buffer = ReplayBuffer(
+    capacity=settings.buffer_capacity,
+    validation_max_records=settings.episode_registry_max,
+)
 
 SKIP_MESSAGES = {
     "fragment_not_in_buffer": "片段已不在缓冲池中，回报被跳过",
@@ -32,6 +35,27 @@ SKIP_MESSAGES = {
     "negative_update_step": "模型更新步号不能为负，回报被跳过",
     "invalid_update_step": "模型更新步号非法，回报被跳过",
 }
+
+VALIDATION_STORE_MESSAGE = (
+    "回合校验记录读写失败，本步未入池、未触发淘汰，请重试；"
+    "已有片段与回合进度保持不变，训练器仍可抽批和回写 TD 误差"
+)
+
+
+@app.exception_handler(ValidationStoreError)
+async def validation_store_error_handler(
+    request: Request, exc: ValidationStoreError
+) -> JSONResponse:
+    """Safety net for validation-ledger I/O failures on any route."""
+    return JSONResponse(
+        status_code=503,
+        content={
+            "detail": str(exc),
+            "error": "validation_store_unavailable",
+            "retryable": True,
+            "message": VALIDATION_STORE_MESSAGE,
+        },
+    )
 
 
 class StepReport(BaseModel):
@@ -104,6 +128,8 @@ def health() -> dict[str, Any]:
         "status": "ok",
         "capacity": buffer.capacity,
         "max_capacity": ReplayBuffer.MAX_CAPACITY,
+        "validation_records": buffer.registry.size(),
+        "validation_max_records": buffer.registry.capacity,
     }
 
 
@@ -114,6 +140,18 @@ def report_step(step: StepReport) -> dict[str, Any]:
         result = buffer.add_step(**step.model_dump())
     except EpisodeSequenceError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValidationStoreError as exc:
+        # Retryable infrastructure failure: add_step validated before any
+        # pool mutation, so the step is not in the pool and no eviction ran.
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "error": "validation_store_unavailable",
+                "retryable": True,
+                "message": VALIDATION_STORE_MESSAGE,
+                "reason": str(exc),
+            },
+        ) from exc
     return _timed(result, started)
 
 
@@ -127,11 +165,28 @@ def report_steps(steps: list[StepReport]) -> dict[str, Any]:
         try:
             accepted.append(buffer.add_step(**step.model_dump()))
         except EpisodeSequenceError as exc:
+            # Steps accepted earlier in the batch are already committed and
+            # are NOT rolled back; the conflict step itself never entered the
+            # pool and did not trigger eviction.
             raise HTTPException(
                 status_code=409,
                 detail={
                     "index": index,
                     "error": str(exc),
+                    "retryable": False,
+                    "accepted_before_error": accepted,
+                },
+            ) from exc
+        except ValidationStoreError as exc:
+            # Same no-rollback semantics for a retryable ledger failure.
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "index": index,
+                    "error": "validation_store_unavailable",
+                    "retryable": True,
+                    "message": VALIDATION_STORE_MESSAGE,
+                    "reason": str(exc),
                     "accepted_before_error": accepted,
                 },
             ) from exc

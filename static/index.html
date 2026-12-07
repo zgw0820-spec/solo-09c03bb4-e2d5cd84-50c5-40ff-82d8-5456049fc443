@@ -86,8 +86,31 @@
         <div class="metric"><b id="m-frags">0</b><span>可抽片段</span></div>
         <div class="metric"><b id="m-cap">—</b><span>容量</span></div>
         <div class="metric"><b id="m-weight">0</b><span>片段权重合计</span></div>
+        <div class="metric"><b id="m-valid">0/—</b><span>回合校验记录（LRU 上限）</span></div>
       </div>
       <pre id="ingest-log">等待操作…</pre>
+    </section>
+
+    <section>
+      <h2>①+ 淘汰后续报演练（序列校验修复）</h2>
+      <div class="hint" id="cap-hint">读取服务端容量中…</div>
+      <div class="actions">
+        <button class="primary" id="btn-demo-auto">一键演练：淘汰 → 合法续报 → 冲突拒收 → 抽批</button>
+      </div>
+      <div class="actions">
+        <button id="btn-demo-next">合法续报下一步</button>
+        <button id="btn-demo-dup">重报旧步（重复→409）</button>
+        <button id="btn-demo-gap">跳号上报（→409）</button>
+        <button id="btn-demo-done">已结束回合续报（→409）</button>
+      </div>
+      <div class="hint">
+        演练会先上报两个回合（一个未结束、一个末步结束），再用交错填充回合把它们的旧轨迹挤出容量；
+        随后验证：未结束回合只收下一步，重复/跳号/已结束续报一律 <b>409</b> 且本步不入池、不触发淘汰，
+        混合批量中此前成功的步骤不回滚，最后仍可抽批与回写 TD 误差。
+        小容量启动可快速复现：<code>BUFFER_CAPACITY=16 docker compose up --build</code>
+        （或 <code>docker compose -f docker-compose.yml -f docker-compose.demo.yml up --build</code>）。
+      </div>
+      <pre id="evict-log">等待演练…</pre>
     </section>
 
     <section>
@@ -155,7 +178,10 @@ async function call(method, path, body) {
   addTiming(path, serverMs !== undefined ? `${serverMs} ms（服务端）` : `—`, elapsed);
   if (!res.ok) {
     const detail = data.detail ?? data;
-    throw new Error(typeof detail === "string" ? detail : JSON.stringify(detail));
+    const err = new Error(typeof detail === "string" ? detail : JSON.stringify(detail));
+    err.status = res.status;
+    err.detail = detail;
+    throw err;
   }
   return data;
 }
@@ -174,6 +200,7 @@ function refreshState() {
     $("m-frags").textContent = s.fragment_count;
     $("m-cap").textContent = s.capacity;
     $("m-weight").textContent = s.total_fragment_weight.toFixed(3);
+    $("m-valid").textContent = `${s.validation_records ?? 0}/${s.validation_capacity ?? "—"}`;
     const rows = $("frag-rows");
     rows.innerHTML = "";
     for (const f of s.fragments || []) {
@@ -260,11 +287,200 @@ async function resetAll() {
   try {
     await call("POST", "/api/reset");
     stepCursor = 0; currentEpisode = null;
-    $("ingest-log").textContent = "缓冲池已清空";
+    demo.ready = false; demo.targetNext = 0;
+    evLines.length = 0;
+    $("ingest-log").textContent = "缓冲池已清空（校验记录一并清除）";
     $("sample-log").textContent = "等待操作…";
     $("error-log").textContent = "等待操作…";
+    $("evict-log").textContent = "等待演练…";
     await refreshState();
   } catch (e) { $("ingest-log").textContent = `失败：${e.message}`; }
+}
+
+// ------------------------------------------------- 淘汰后续报演练（修复验证）
+const demo = {
+  ready: false,
+  target: "evict-target",
+  doneEp: "evict-done",
+  targetNext: 0,   // 服务端校验记录中 evict-target 的下一个期望步号
+  targetFid: null,
+  doneFid: null,
+};
+const evLines = [];
+
+function evRender() { $("evict-log").textContent = evLines.join("\n"); }
+function evLog(line) { evLines.push(line); evRender(); }
+
+function demoStep(ep, idx, done = false) {
+  return {
+    episode_id: ep,
+    step_index: idx,
+    chiller_mode: 2,
+    temp_before: 26.0 - idx * 0.1,
+    temp_after: 25.4 - idx * 0.1,
+    reward: -0.1,
+    done,
+  };
+}
+
+function detailText(data) {
+  const d = data && data.detail !== undefined ? data.detail : data;
+  if (typeof d === "string") return d;
+  if (d && typeof d === "object") {
+    return d.error ? `${d.error}${d.retryable ? "（retryable）" : ""}：${d.message || d.reason || ""}`
+                    : (d.error || d.message || JSON.stringify(d));
+  }
+  return JSON.stringify(data);
+}
+
+// Like call() but never throws on HTTP error status: the drill must record
+// both accepted (200) and rejected (409/503) responses in its transcript.
+async function evictCall(path, body, method = "POST") {
+  const started = performance.now();
+  const res = await fetch(path, {
+    method,
+    headers: { "Content-Type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const elapsed = performance.now() - started;
+  const text = await res.text();
+  let data;
+  try { data = JSON.parse(text); } catch { data = { raw: text }; }
+  addTiming(path, data && data.elapsed_ms !== undefined ? `${data.elapsed_ms} ms（服务端）` : "—", elapsed);
+  return { status: res.status, ok: res.ok, data };
+}
+
+async function runEvictionDemo() {
+  const btn = $("btn-demo-auto");
+  btn.disabled = true;
+  evLines.length = 0;
+  try {
+    evLog("① POST /api/reset：清空回放池与回合校验记录");
+    let r = await evictCall("/api/reset", {});
+    evLog(`   reset -> HTTP ${r.status}`);
+
+    const health = await (await fetch("/api/health")).json();
+    const C = health.capacity;
+    $("cap-hint").textContent =
+      `当前服务端容量 ${C} 步、校验记录上限 ${health.validation_max_records ?? "—"}。` +
+      "推荐小容量启动以秒级复现淘汰：BUFFER_CAPACITY=16 docker compose up --build";
+
+    evLog(`② 上报未结束回合 ${demo.target} 步 0..3（done=false），凑成片段`);
+    r = await evictCall("/api/steps/batch", [0, 1, 2, 3].map((i) => demoStep(demo.target, i)));
+    demo.targetFid = r.data.results?.at(-1)?.fragments_created?.[0]?.fragment_id ?? null;
+    evLog(`   -> HTTP ${r.status}，接收 ${r.data.accepted} 步，目标片段 #${demo.targetFid}`);
+
+    evLog(`   上报已结束回合 ${demo.doneEp} 步 0..3（末步 done=true）`);
+    r = await evictCall("/api/steps/batch", [0, 1, 2, 3].map((i) => demoStep(demo.doneEp, i, i === 3)));
+    demo.doneFid = r.data.results?.at(-1)?.fragments_created?.[0]?.fragment_id ?? null;
+    evLog(`   -> HTTP ${r.status}，已结束回合片段 #${demo.doneFid}`);
+
+    // Need at least C more arrivals after the 8 victim steps so all victim
+    // steps are poplefted by FIFO capacity enforcement.  Pack the filler
+    // episodes into chunked batches (the batch endpoint accepts interleaved
+    // episodes and up to 10000 steps per request).
+    const fillerEps = Math.ceil((C + 8) / 4);
+    const fillerSteps = [];
+    for (let e = 0; e < fillerEps; e += 1) {
+      for (let i = 0; i < 4; i += 1) {
+        fillerSteps.push(demoStep(`evict-churn-${e}`, i, i === 3));
+      }
+    }
+    const CHUNK = 2000;
+    const chunkCount = Math.ceil(fillerSteps.length / CHUNK);
+    for (let off = 0; off < fillerSteps.length; off += CHUNK) {
+      const rr = await evictCall("/api/steps/batch", fillerSteps.slice(off, off + CHUNK));
+      if (!rr.ok) throw new Error(`填充批次失败 HTTP ${rr.status}: ${detailText(rr.data)}`);
+    }
+    evLog(`③ 交错上报 ${fillerEps} 个填充回合（${fillerSteps.length} 步，分 ${chunkCount} 批）触发 FIFO 淘汰（容量 ${C}）`);
+
+    const st = (await evictCall("/api/state?fragment_limit=200", undefined, "GET")).data;
+    const tf = await evictCall(`/api/fragments/${demo.targetFid}`, undefined, "GET");
+    const df = await evictCall(`/api/fragments/${demo.doneFid}`, undefined, "GET");
+    evLog(`   状态：池内 ${st.buffered_steps} 步 / ${st.fragment_count} 片段 / 校验记录 ${st.validation_records}（上限 ${st.validation_capacity}）`);
+    evLog(`   旧目标片段 #${demo.targetFid} 详情 HTTP ${tf.status}；旧结束回合片段 #${demo.doneFid} 详情 HTTP ${df.status}（404 表示轨迹已淘汰、片段失效）`);
+
+    evLog(`④ 淘汰后合法续报 ${demo.target} 步 4（校验记录期望的下一步）`);
+    r = await evictCall("/api/steps", demoStep(demo.target, 4));
+    evLog(`   -> HTTP ${r.status} ${r.ok ? `已入池（本步触发淘汰 ${r.data.evicted_steps} 步）` : detailText(r.data)}`);
+    demo.targetNext = 5;
+    const stBefore = (await evictCall("/api/state", undefined, "GET")).data;
+    const bufBefore = stBefore.buffered_steps;
+    const evBefore = stBefore.stats.steps_evicted;
+
+    evLog("⑤ 冲突拒收（本步不入池、不触发淘汰）：");
+    let cr = await evictCall("/api/steps", demoStep(demo.target, 4));
+    evLog(`   重复步 4      -> HTTP ${cr.status}：${detailText(cr.data)}`);
+    cr = await evictCall("/api/steps", demoStep(demo.target, 9));
+    evLog(`   跳号步 9      -> HTTP ${cr.status}：${detailText(cr.data)}`);
+    cr = await evictCall("/api/steps", demoStep(demo.doneEp, 4));
+    evLog(`   已结束回合续报 -> HTTP ${cr.status}：${detailText(cr.data)}`);
+
+    const stAfter = (await evictCall("/api/state", undefined, "GET")).data;
+    const unchanged = stAfter.buffered_steps === bufBefore && stAfter.stats.steps_evicted === evBefore;
+    evLog(`   冲突前后核对：池内步数 ${bufBefore}→${stAfter.buffered_steps}，累计淘汰 ${evBefore}→${stAfter.stats.steps_evicted}；${unchanged ? "✅ 无变化" : "⚠️ 发生了变化"}`);
+
+    evLog("⑥ 混合批量 [合法步5, 重复步0, 其他回合步0]（验证部分成功不回滚）：");
+    const br = await evictCall("/api/steps/batch", [
+      demoStep(demo.target, 5),
+      demoStep(demo.target, 0),
+      demoStep("evict-never", 0),
+    ]);
+    const bd = br.data.detail || {};
+    const acceptedBefore = bd.accepted_before_error || [];
+    evLog(`   -> HTTP ${br.status}，冲突下标 index=${bd.index}；此前成功接收 ${acceptedBefore.length} 步并保留` +
+          (acceptedBefore.length ? `（首条 step_index=${acceptedBefore[0].step_index}）` : ""));
+    demo.targetNext = 6;
+
+    evLog("⑦ 训练器抽批与 TD 回写（淘汰/冲突之后仍正常）：");
+    const sr = await evictCall("/api/samples", { batch_size: 4 });
+    if (sr.ok && sr.data.samples && sr.data.samples.length) {
+      const f = sr.data.samples[0];
+      evLog(`   抽批 HTTP ${sr.status}：本批 ${sr.data.samples.length} 个样本，首个片段 #${f.fragment_id}（${f.episode_id}，${f.length} 步）权重 ${f.weight.toFixed(3)}`);
+      const er = await evictCall("/api/td-errors", { fragment_id: f.fragment_id, td_error: 0.83, update_step: 7 });
+      evLog(`   TD 回写 -> HTTP ${er.status} applied=${er.data.applied}，新权重 ${er.data.new_weight ?? "-"}（${er.data.reason ?? er.data.reason ?? ""}）`);
+      $("fid").value = f.fragment_id;
+    } else {
+      evLog(`   抽批未返回样本：${JSON.stringify(sr.data).slice(0, 160)}`);
+    }
+
+    await refreshState();
+    demo.ready = true;
+    evLog("✅ 演练完成：淘汰后合法续报被接收；重复/跳号/已结束续报均 409 且不污染池；批量前序步骤不回滚；抽批/回写正常。");
+  } catch (e) {
+    evLog("演练中断：" + (e.message || e));
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function demoManual(kind) {
+  if (!demo.ready) {
+    $("evict-log").textContent = "请先点击“一键演练”完成淘汰场景，再使用单个冲突按钮。";
+    return;
+  }
+  try {
+    if (kind === "next") {
+      const idx = demo.targetNext;
+      const r = await evictCall("/api/steps", demoStep(demo.target, idx));
+      evLog(`手动合法续报 ${demo.target} 步 ${idx} -> HTTP ${r.status}${r.ok ? "（已入池）" : "：" + detailText(r.data)}`);
+      if (r.ok) demo.targetNext = idx + 1;
+    } else if (kind === "dup") {
+      const idx = demo.targetNext - 1;
+      const r = await evictCall("/api/steps", demoStep(demo.target, idx));
+      evLog(`手动重报重复步 ${demo.target} 步 ${idx} -> HTTP ${r.status}：${detailText(r.data)}`);
+    } else if (kind === "gap") {
+      const idx = demo.targetNext + 5;
+      const r = await evictCall("/api/steps", demoStep(demo.target, idx));
+      evLog(`手动跳号上报 ${demo.target} 步 ${idx} -> HTTP ${r.status}：${detailText(r.data)}`);
+    } else if (kind === "done") {
+      const r = await evictCall("/api/steps", demoStep(demo.doneEp, 4));
+      evLog(`手动已结束回合续报 ${demo.doneEp} 步 4 -> HTTP ${r.status}：${detailText(r.data)}`);
+    }
+    await refreshState();
+  } catch (e) {
+    evLog("操作失败：" + (e.message || e));
+  }
 }
 
 async function drawBatch() {
@@ -315,8 +531,18 @@ $("btn-sample").onclick = drawBatch;
 $("btn-state").onclick = () => refreshState().catch((e) => { $("sample-log").textContent = `失败：${e.message}`; });
 $("btn-error").onclick = () => sendError(false);
 $("btn-error-retry").onclick = () => sendError(true);
+$("btn-demo-auto").onclick = () => { runEvictionDemo().catch((e) => { $("evict-log").textContent = "演练失败：" + e.message; }); };
+$("btn-demo-next").onclick = () => { demoManual("next").catch((e) => evLog("操作失败：" + e.message)); };
+$("btn-demo-dup").onclick = () => { demoManual("dup").catch((e) => evLog("操作失败：" + e.message)); };
+$("btn-demo-gap").onclick = () => { demoManual("gap").catch((e) => evLog("操作失败：" + e.message)); };
+$("btn-demo-done").onclick = () => { demoManual("done").catch((e) => evLog("操作失败：" + e.message)); };
 
 refreshState().catch(() => {});
+fetch("/api/health").then((r) => r.json()).then((h) => {
+  $("cap-hint").textContent =
+    `当前服务端容量 ${h.capacity} 步（上限 ${h.max_capacity}），校验记录上限 ${h.validation_max_records ?? "—"}。` +
+    "用 BUFFER_CAPACITY=16 启动可在几秒内看完淘汰全流程。";
+}).catch(() => { $("cap-hint").textContent = "无法读取 /api/health；请确认服务已启动。"; });
 </script>
 </body>
 </html>

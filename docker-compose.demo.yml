@@ -1,0 +1,12 @@
+# 淘汰演练专用覆盖配置：把缓冲容量调到 16 步，
+# 网页“①+ 淘汰后续报演练”一键脚本约 30 步即可触发 FIFO 淘汰。
+#
+# 用法：
+#   docker compose -f docker-compose.yml -f docker-compose.demo.yml up --build
+# 或等价地：
+#   BUFFER_CAPACITY=16 docker compose up --build
+services:
+  replay:
+    environment:
+      BUFFER_CAPACITY: "16"
+      EPISODE_REGISTRY_MAX: "10000"
